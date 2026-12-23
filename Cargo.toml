@@ -1,0 +1,17 @@
+[package]
+name = "whotalked"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Local transcripts that show who said what, for Apple Silicon Macs"
+repository = "https://github.com/painhardcore/whotalked"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+parakeet-rs = "=0.5.0"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+speakrs = { version = "=0.8.1", default-features = false, features = ["coreml"] }
