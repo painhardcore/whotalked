@@ -151,22 +151,8 @@ fn transcribe(
     let duration = samples.len() as f64 / audio::RATE as f64;
     eprintln!("Audio: {}", transcript::clock(duration));
 
-    let live = std::io::stderr().is_terminal();
-    let words = asr::transcribe(&models.join("parakeet"), &samples, |done| {
-        if live {
-            eprint!("\rTranscribing: {:3.0}%", done * 100.0);
-        }
-    })?;
-    if live {
-        eprintln!();
-    }
-    if words.is_empty() {
-        bail!("no speech found in {}", file.display());
-    }
-
     eprintln!("Finding speakers");
     let mut diarization = diarize::diarize(&models.join("speakrs"), &samples)?;
-    drop(samples);
     if let Some(max) = max_speakers.map(usize::from) {
         let found = diarization.voices.len();
         if found < max {
@@ -174,6 +160,25 @@ fn transcribe(
         }
         diarization.merge_down_to(max);
     }
+
+    let live = std::io::stderr().is_terminal();
+    let words = asr::transcribe(
+        &models.join("parakeet"),
+        &samples,
+        &diarization.segments,
+        |done| {
+            if live {
+                eprint!("\rTranscribing: {:3.0}%", done * 100.0);
+            }
+        },
+    )?;
+    if live {
+        eprintln!();
+    }
+    if words.is_empty() {
+        bail!("no speech found in {}", file.display());
+    }
+    drop(samples);
 
     let (words, order) = transcript::attribute(words, &diarization.segments);
     let voiceprints: Vec<_> = order

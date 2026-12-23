@@ -1,26 +1,68 @@
 use crate::audio::RATE;
-use crate::transcript::Word;
+use crate::transcript::{Segment, Word};
 use anyhow::{Result, anyhow};
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
+use std::ops::Range;
 use std::path::Path;
 
 const MAX_CHUNK: usize = 28 * RATE;
-const CONTEXT: usize = RATE;
+const CONTEXT_SECS: f64 = 2.0;
+const WORD_MARGIN_SECS: f64 = 0.4;
+const SKIPPED_SECS: f64 = 1.0;
 const SAME_WORD_SECS: f64 = 0.3;
 const THREADS: usize = 4;
 
-pub fn transcribe(model: &Path, audio: &[f32], mut progress: impl FnMut(f64)) -> Result<Vec<Word>> {
-    let failed = |e| anyhow!("speech recognition failed: {e}");
+pub fn transcribe(
+    model: &Path,
+    audio: &[f32],
+    speech: &[Segment],
+    mut progress: impl FnMut(f64),
+) -> Result<Vec<Word>> {
     let config = ExecutionConfig::new()
         .with_environment(parakeet_rs::ort::init().build()?)
         .with_intra_threads(THREADS);
     let mut parakeet = ParakeetTDT::from_pretrained(model, Some(config)).map_err(failed)?;
 
-    let cuts = cuts(audio);
+    let mut words = recognize(&mut parakeet, audio, 0..audio.len(), &mut progress)?;
+    let mut recovered = vec![];
+    for (start, end) in skipped(&words, speech) {
+        let from = sample(start - CONTEXT_SECS);
+        let to = sample(end + CONTEXT_SECS).min(audio.len());
+        let found = recognize(&mut parakeet, audio, from..to, |_| {})?;
+        recovered.extend(
+            found
+                .into_iter()
+                .filter(|w| (start..end).contains(&middle(w))),
+        );
+    }
+    words.extend(recovered);
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(words)
+}
+
+fn failed(error: parakeet_rs::Error) -> anyhow::Error {
+    anyhow!("speech recognition failed: {error}")
+}
+
+fn sample(seconds: f64) -> usize {
+    (seconds * RATE as f64) as usize
+}
+
+fn middle(word: &Word) -> f64 {
+    (word.start + word.end) / 2.0
+}
+
+fn recognize(
+    parakeet: &mut ParakeetTDT,
+    audio: &[f32],
+    range: Range<usize>,
+    mut progress: impl FnMut(f64),
+) -> Result<Vec<Word>> {
     let mut words = vec![];
-    for pair in cuts.windows(2) {
-        let from = pair[0].saturating_sub(CONTEXT);
-        let to = (pair[1] + CONTEXT).min(audio.len());
+    for pair in cuts(&audio[range.clone()]).windows(2) {
+        let (start, end) = (range.start + pair[0], range.start + pair[1]);
+        let from = start.saturating_sub(sample(CONTEXT_SECS)).max(range.start);
+        let to = (end + sample(CONTEXT_SECS)).min(range.end);
         let offset = from as f64 / RATE as f64;
         let result = parakeet
             .transcribe_samples(
@@ -41,10 +83,41 @@ pub fn transcribe(model: &Path, audio: &[f32], mut progress: impl FnMut(f64)) ->
                 },
             );
         }
-        join(&mut words, chunk, pair[0] as f64 / RATE as f64);
-        progress(pair[1] as f64 / audio.len() as f64);
+        join(&mut words, chunk, start as f64 / RATE as f64);
+        progress(end as f64 / audio.len() as f64);
     }
     Ok(words)
+}
+
+fn skipped(words: &[Word], speech: &[Segment]) -> Vec<(f64, f64)> {
+    let mut gaps = vec![];
+    let mut previous = 0.0_f64;
+    for (start, end) in words
+        .iter()
+        .map(|w| (w.start, w.end))
+        .chain([(f64::INFINITY, f64::INFINITY)])
+    {
+        let gap = (previous + WORD_MARGIN_SECS, start - WORD_MARGIN_SECS);
+        previous = previous.max(end);
+        if gap.1 - gap.0 < SKIPPED_SECS {
+            continue;
+        }
+        let inside: Vec<_> = speech
+            .iter()
+            .map(|s| (s.start.max(gap.0), s.end.min(gap.1)))
+            .filter(|(from, to)| from < to)
+            .collect();
+        if inside.iter().map(|(from, to)| to - from).sum::<f64>() >= SKIPPED_SECS {
+            gaps.push(
+                inside
+                    .iter()
+                    .fold((f64::INFINITY, 0.0), |all: (f64, f64), part| {
+                        (all.0.min(part.0), all.1.max(part.1))
+                    }),
+            );
+        }
+    }
+    gaps
 }
 
 fn push_token(words: &mut Vec<Word>, token: Word) {
@@ -90,7 +163,7 @@ fn join(left: &mut Vec<Word>, right: Vec<Word>, cut: f64) {
             .flat_map(char::to_lowercase)
             .collect()
     };
-    let near = CONTEXT as f64 / RATE as f64 + SAME_WORD_SECS;
+    let near = CONTEXT_SECS + SAME_WORD_SECS;
     let tail = left.partition_point(|w| w.start < cut - near);
     let mut shared: Option<(f64, usize, usize)> = None;
     for (i, a) in left.iter().enumerate().skip(tail) {
@@ -111,7 +184,6 @@ fn join(left: &mut Vec<Word>, right: Vec<Word>, cut: f64) {
         left.truncate(i);
         left.extend(right.into_iter().skip(j));
     } else {
-        let middle = |w: &Word| (w.start + w.end) / 2.0;
         left.retain(|w| middle(w) < cut);
         left.extend(right.into_iter().filter(|w| middle(w) >= cut));
     }
@@ -169,6 +241,24 @@ mod tests {
         let left = [("one", 9.0), ("noise", 10.5)];
         let right = [("hiss", 9.3), ("two", 10.4)];
         assert_eq!(joined(&left, &right, 10.0), "one two");
+    }
+
+    #[test]
+    fn speech_without_words_is_found_and_silence_is_ignored() {
+        let words = words(&[("a", 0.0), ("b", 10.0), ("c", 30.0)]);
+        let speech = [
+            (0.0, 0.3),
+            (3.0, 5.0),
+            (6.0, 7.0),
+            (9.9, 10.3),
+            (32.0, 34.0),
+        ]
+        .map(|(start, end)| Segment {
+            start,
+            end,
+            speaker: 0,
+        });
+        assert_eq!(skipped(&words, &speech), [(3.0, 7.0), (32.0, 34.0)]);
     }
 
     #[test]

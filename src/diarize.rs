@@ -76,7 +76,7 @@ pub fn diarize(models: &Path, audio: &[f32]) -> Result<Diarization> {
     let result = pipeline.finish_post_inference(artifacts, &PipelineConfig::for_mode(mode))?;
 
     let segments = result
-        .segments
+        .exclusive_segments
         .iter()
         .map(|s| {
             let cluster = s
